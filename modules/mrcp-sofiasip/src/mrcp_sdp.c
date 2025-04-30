@@ -435,7 +435,9 @@ static apt_bool_t mrcp_control_media_generate(mrcp_control_descriptor_t *control
 				apt_id_resource_parse(&value,'@',&control_media->session_id,&control_media->resource_name,pool);
 				break;
 			case MRCP_ATTRIB_CMID:
-				mrcp_cmid_add(control_media->cmid_arr,atoi(attrib->a_value));
+				if(attrib->a_value && *a->value){
+					mrcp_cmid_add(control_media->cmid_arr,atoi(attrib->a_value));
+				}
 				break;
 			default:
 				break;
