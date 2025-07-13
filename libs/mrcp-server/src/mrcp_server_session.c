@@ -323,8 +323,9 @@ apt_bool_t mrcp_server_signaling_message_process(mrcp_signaling_message_t *signa
 {
 	mrcp_server_session_t *session = signaling_message->session;
 	if(session->active_request) {
-		apt_log(APT_LOG_MARK,APT_PRIO_DEBUG,"Push Request to Queue " APT_NAMESID_FMT, 
-			MRCP_SESSION_NAMESID(session));
+		apr_size_t queue_size = apt_list_size_get(session->request_queue);
+		apt_log(APT_LOG_MARK,APT_PRIO_DEBUG,"Push Request to Queue " APT_NAMESID_FMT " Queue Size:%"APR_SIZE_T_FMT,
+			MRCP_SESSION_NAMESID(session), queue_size);
 		apt_list_push_back(session->request_queue,signaling_message,session->base.pool);
 	}
 	else {

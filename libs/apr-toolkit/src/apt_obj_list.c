@@ -28,6 +28,7 @@ struct apt_list_elem_t {
 struct apt_obj_list_t {
 	APR_RING_HEAD(apt_list_head_t, apt_list_elem_t) head;
 	apr_pool_t                                     *pool;
+	apr_size_t                                      size;
 };
 
 
@@ -36,6 +37,7 @@ APT_DECLARE(apt_obj_list_t*) apt_list_create(apr_pool_t *pool)
 {
 	apt_obj_list_t *list = apr_palloc(pool, sizeof(apt_obj_list_t));
 	list->pool = pool;
+	list->size = 0;
 	APR_RING_INIT(&list->head, apt_list_elem_t, link);
 	return list;
 }
@@ -51,6 +53,7 @@ APT_DECLARE(apt_list_elem_t*) apt_list_push_back(apt_obj_list_t *list, void *obj
 	elem->obj = obj;
 
 	APR_RING_INSERT_TAIL(&list->head,elem,apt_list_elem_t,link);
+	list->size++;
 	return elem;
 }
 
@@ -62,6 +65,7 @@ APT_DECLARE(void*) apt_list_pop_front(apt_obj_list_t *list)
 	}
 	elem = APR_RING_FIRST(&list->head);
 	APR_RING_REMOVE(elem,link);
+	list->size--;
 	return elem->obj;
 }
 
@@ -124,6 +128,7 @@ APT_DECLARE(apt_list_elem_t*) apt_list_elem_insert(apt_obj_list_t *list, apt_lis
 	apt_list_elem_t *new_elem = apr_palloc(pool,sizeof(apt_list_elem_t));
 	new_elem->obj = obj;
 	APR_RING_INSERT_BEFORE(elem,new_elem,link);
+	list->size++;
 	return new_elem;
 }
 
@@ -131,6 +136,7 @@ APT_DECLARE(apt_list_elem_t*) apt_list_elem_remove(apt_obj_list_t *list, apt_lis
 {
 	apt_list_elem_t *next_elem = APR_RING_NEXT(elem,link);
 	APR_RING_REMOVE(elem,link);
+	list->size--;
 	if(next_elem == APR_RING_SENTINEL(&list->head,apt_list_elem_t,link)) {
 		next_elem = NULL;
 	}
@@ -144,6 +150,12 @@ APT_DECLARE(apt_bool_t) apt_list_is_empty(const apt_obj_list_t *list)
 	}
 	return FALSE;
 }
+
+APT_DECLARE(apr_size_t) apt_list_size_get(const apt_obj_list_t *list)
+{
+	return list->size;
+}
+
 
 APT_DECLARE(void*) apt_list_elem_object_get(const apt_list_elem_t *elem)
 {

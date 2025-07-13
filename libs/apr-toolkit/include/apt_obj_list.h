@@ -126,6 +126,13 @@ APT_DECLARE(apt_list_elem_t*) apt_list_elem_remove(apt_obj_list_t *list, apt_lis
 APT_DECLARE(apt_bool_t) apt_list_is_empty(const apt_obj_list_t *list);
 
 /**
+ * Get the size of the list.
+ * @param list the list to get size of
+ * @return the size of the list
+ */
+APT_DECLARE(apr_size_t) apt_list_size_get(const apt_obj_list_t *list);
+
+/**
  * Retrieve the object associated with element.
  * @param elem the element to retrieve object from
  */
