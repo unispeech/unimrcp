@@ -55,6 +55,62 @@ MPF_DECLARE(apt_bool_t) mpf_rtp_stream_remove(mpf_audio_stream_t *stream);
  */
 MPF_DECLARE(apt_bool_t) mpf_rtp_stream_modify(mpf_audio_stream_t *stream, mpf_rtp_stream_descriptor_t *descriptor);
 
+
+/** RTP stream statistics, snapshot taken when the receiver/transmitter is closed */
+typedef struct mpf_rtp_stream_stat_t mpf_rtp_stream_stat_t;
+
+/** RTP stream statistics */
+struct mpf_rtp_stream_stat_t {
+	/** Receiver statistics are available */
+	apt_bool_t   rx_valid;
+	/** Transmitter statistics are available */
+	apt_bool_t   tx_valid;
+
+	/** Local RTP address */
+	const char  *local_ip;
+	/** Local RTP port */
+	apr_port_t   local_port;
+	/** Remote RTP address */
+	const char  *remote_ip;
+	/** Remote RTP port */
+	apr_port_t   remote_port;
+
+	/** Number of received packets */
+	apr_uint32_t received_packets;
+	/** Number of lost packets */
+	apr_uint32_t lost_packets;
+	/** Number of discarded packets (jitter buffer) */
+	apr_uint32_t discarded_packets;
+	/** Number of ignored packets */
+	apr_uint32_t ignored_packets;
+	/** Interarrival jitter in RTP timestamp units */
+	apr_uint32_t jitter;
+	/** Interarrival jitter in msec */
+	apr_uint32_t jitter_ms;
+	/** Jitter buffer playout delay in msec */
+	apr_uint32_t playout_delay;
+
+	/** Number of sent packets */
+	apr_uint32_t sent_packets;
+	/** Number of sent octets */
+	apr_uint32_t sent_octets;
+
+	/** Duration of the RTP stream in msec (from first open to last close) */
+	apr_uint32_t duration_ms;
+
+	/** Name of the codec used to decode (receive) */
+	const char  *rx_codec;
+	/** Name of the codec used to encode (transmit) */
+	const char  *tx_codec;
+};
+
+/**
+ * Get RTP stream statistics.
+ * @param stream the RTP stream to get statistics of
+ * @return the statistics, or NULL if the stream is not an RTP stream
+ */
+MPF_DECLARE(const mpf_rtp_stream_stat_t*) mpf_rtp_stream_stat_get(const mpf_audio_stream_t *stream);
+
 APT_END_EXTERN_C
 
 #endif /* MPF_RTP_STREAM_H */

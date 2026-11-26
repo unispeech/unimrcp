@@ -71,6 +71,10 @@ struct mpf_rtp_stream_t {
 
 	apt_timer_t                *rtcp_tx_timer;
 	apt_timer_t                *rtcp_rx_timer;
+
+	/* statistics snapshot exposed via mpf_rtp_stream_stat_get() */
+	mpf_rtp_stream_stat_t       stat;
+	apr_time_t                  open_time;
 	
 	apr_pool_t                 *pool;
 };
@@ -131,6 +135,8 @@ MPF_DECLARE(mpf_audio_stream_t*) mpf_rtp_stream_create(mpf_termination_t *termin
 	rtp_stream->rtcp_tx_timer = NULL;
 	rtp_stream->rtcp_rx_timer = NULL;
 	rtp_stream->state = MPF_MEDIA_DISABLED;
+	memset(&rtp_stream->stat,0,sizeof(rtp_stream->stat));
+	rtp_stream->open_time = 0;
 	rtp_receiver_init(&rtp_stream->receiver);
 	rtp_transmitter_init(&rtp_stream->transmitter);
 	rtp_stream->transmitter.sr_stat.ssrc = (apr_uint32_t)apr_time_now();
@@ -487,6 +493,36 @@ static apt_bool_t mpf_rtp_stream_destroy(mpf_audio_stream_t *stream)
 	return TRUE;
 }
 
+static void mpf_rtp_stream_stat_common_update(mpf_rtp_stream_t *rtp_stream)
+{
+	mpf_rtp_stream_stat_t *stat = &rtp_stream->stat;
+	stat->local_ip = rtp_stream->rtp_l_sockaddr->hostname;
+	stat->local_port = rtp_stream->rtp_l_sockaddr->port;
+	stat->remote_ip = rtp_stream->rtp_r_sockaddr->hostname;
+	stat->remote_port = rtp_stream->rtp_r_sockaddr->port;
+	if(rtp_stream->open_time) {
+		stat->duration_ms = (apr_uint32_t)apr_time_as_msec(apr_time_now() - rtp_stream->open_time);
+	}
+}
+
+static const char* mpf_rtp_stream_codec_name_get(const mpf_codec_descriptor_t *descriptor)
+{
+	if(descriptor && descriptor->name.buf) {
+		return descriptor->name.buf;
+	}
+	return NULL;
+}
+
+MPF_DECLARE(const mpf_rtp_stream_stat_t*) mpf_rtp_stream_stat_get(const mpf_audio_stream_t *stream)
+{
+	const mpf_rtp_stream_t *rtp_stream;
+	if(!stream || stream->vtable != &vtable || !stream->obj) {
+		return NULL;
+	}
+	rtp_stream = stream->obj;
+	return &rtp_stream->stat;
+}
+
 static apt_bool_t mpf_rtp_rx_stream_open(mpf_audio_stream_t *stream, mpf_codec_t *codec)
 {
 	mpf_rtp_stream_t *rtp_stream = stream->obj;
@@ -501,6 +537,10 @@ static apt_bool_t mpf_rtp_rx_stream_open(mpf_audio_stream_t *stream, mpf_codec_t
 						stream->rx_descriptor,
 						codec,
 						rtp_stream->pool);
+
+	if(!rtp_stream->open_time) {
+		rtp_stream->open_time = apr_time_now();
+	}
 
 	apt_log(MPF_LOG_MARK,APT_PRIO_INFO,
 			"Open RTP Receiver %s:%hu <- %s:%hu playout [%u ms] bounds [%u - %u ms] adaptive [%d] skew detection [%d]",
@@ -545,6 +585,28 @@ static apt_bool_t mpf_rtp_rx_stream_close(mpf_audio_stream_t *stream)
 			mpf_jitter_buffer_playout_delay_get(receiver->jb),
 			receiver->stat.discarded_packets,
 			receiver->stat.ignored_packets);
+
+	/* keep a snapshot of the receiver statistics (used e.g. for X-RTP-Stat SIP header) */
+	{
+		mpf_rtp_stream_stat_t *stat = &rtp_stream->stat;
+		const mpf_codec_descriptor_t *descriptor = stream->rx_descriptor;
+		apr_uint32_t clock_rate = 0;
+		if(descriptor) {
+			clock_rate = descriptor->rtp_sampling_rate ? descriptor->rtp_sampling_rate : descriptor->sampling_rate;
+		}
+		mpf_rtp_stream_stat_common_update(rtp_stream);
+		stat->received_packets = receiver->stat.received_packets;
+		stat->lost_packets = receiver->stat.lost_packets;
+		stat->discarded_packets = receiver->stat.discarded_packets;
+		stat->ignored_packets = receiver->stat.ignored_packets;
+		/* rr_stat.jitter is stored scaled by 16 (RFC 3550 A.8), as printed in the log above */
+		stat->jitter = receiver->rr_stat.jitter;
+		stat->jitter_ms = clock_rate ? (apr_uint32_t)(((apr_uint64_t)(receiver->rr_stat.jitter >> 4) * 1000) / clock_rate) : 0;
+		stat->playout_delay = mpf_jitter_buffer_playout_delay_get(receiver->jb);
+		stat->rx_codec = mpf_rtp_stream_codec_name_get(descriptor);
+		stat->rx_valid = TRUE;
+	}
+
 	mpf_jitter_buffer_destroy(receiver->jb);
 	return TRUE;
 }
@@ -927,6 +989,9 @@ static apt_bool_t mpf_rtp_tx_stream_open(mpf_audio_stream_t *stream, mpf_codec_t
 
 	transmitter->inactivity = 1;
 	transmitter->codec = codec;
+	if(!rtp_stream->open_time) {
+		rtp_stream->open_time = apr_time_now();
+	}
 	apt_log(MPF_LOG_MARK,APT_PRIO_INFO,"Open RTP Transmitter %s:%hu -> %s:%hu",
 			rtp_stream->rtp_l_sockaddr->hostname,
 			rtp_stream->rtp_l_sockaddr->port,
@@ -948,6 +1013,13 @@ static apt_bool_t mpf_rtp_tx_stream_close(mpf_audio_stream_t *stream)
 			rtp_stream->rtp_r_sockaddr->port,
 			rtp_stream->transmitter.sr_stat.sent_packets,
 			rtp_stream->transmitter.sr_stat.sent_octets);
+
+	/* keep a snapshot of the transmitter statistics (used e.g. for X-RTP-Stat SIP header) */
+	mpf_rtp_stream_stat_common_update(rtp_stream);
+	rtp_stream->stat.sent_packets = rtp_stream->transmitter.sr_stat.sent_packets;
+	rtp_stream->stat.sent_octets = rtp_stream->transmitter.sr_stat.sent_octets;
+	rtp_stream->stat.tx_codec = mpf_rtp_stream_codec_name_get(stream->tx_descriptor);
+	rtp_stream->stat.tx_valid = TRUE;
 	return TRUE;
 }
 

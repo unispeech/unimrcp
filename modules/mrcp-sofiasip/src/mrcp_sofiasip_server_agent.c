@@ -28,6 +28,7 @@ typedef struct mrcp_sofia_session_t mrcp_sofia_session_t;
 #undef strcasecmp
 #undef strncasecmp
 #include <apr_general.h>
+#include <apr_strings.h>
 
 #include "mrcp_sofiasip_server_agent.h"
 #include "mrcp_sofiasip_logger.h"
@@ -35,6 +36,7 @@ typedef struct mrcp_sofia_session_t mrcp_sofia_session_t;
 #include "mrcp_session.h"
 #include "mrcp_session_descriptor.h"
 #include "mrcp_sdp.h"
+#include "mpf_rtp_stream.h"
 #include "apt_text_stream.h"
 #include "apt_log.h"
 
@@ -54,7 +56,17 @@ struct mrcp_sofia_session_t {
 	nua_handle_t               *nh;
 
 	mrcp_session_attribs_t      attribs;
+
+	/** Incoming BYE saved until the session is terminated (to answer with RTP statistics) */
+	nua_saved_event_t           bye_event[1];
+	/** Whether an incoming BYE is waiting for the final response */
+	apt_bool_t                  bye_pending;
+	/** Whether session termination has already been requested */
+	apt_bool_t                  terminate_requested;
 };
+
+/** Name of the SIP header carrying RTP statistics (as expected by heplify-server, case-sensitive) */
+#define RTP_STAT_HEADER_NAME "X-RTP-Stat"
 
 /* Task Interface */
 static void mrcp_sofia_task_on_offline(apt_task_t *base);
@@ -207,7 +219,8 @@ static nua_t* mrcp_sofia_nua_create(void *obj, su_root_t *root)
 		sofia_agent,               /* Additional data to pass to callback */
 		NUTAG_URL(sofia_agent->sip_bind_str), /* Address to bind to */
 		NUTAG_AUTOANSWER(0),
-		NUTAG_APPL_METHOD("OPTIONS"),
+		/* BYE is answered by the application, once RTP statistics are available */
+		NUTAG_APPL_METHOD("OPTIONS, BYE"),
 		TAG_IF(sofia_config->sip_t1,NTATAG_SIP_T1(sofia_config->sip_t1)),
 		TAG_IF(sofia_config->sip_t2,NTATAG_SIP_T2(sofia_config->sip_t2)),
 		TAG_IF(sofia_config->sip_t4,NTATAG_SIP_T4(sofia_config->sip_t4)),
@@ -237,6 +250,8 @@ static mrcp_sofia_session_t* mrcp_sofia_session_create(mrcp_sofia_agent_t *sofia
 	
 	nua_handle_bind(nh, sofia_session);
 	sofia_session->nh = nh;
+	sofia_session->bye_pending = FALSE;
+	sofia_session->terminate_requested = FALSE;
 
 	mrcp_session_attribs_init(&sofia_session->attribs);
 	return sofia_session;
@@ -305,10 +320,66 @@ static apt_bool_t mrcp_sofia_on_session_answer(mrcp_session_t *session, mrcp_ses
 	return TRUE;
 }
 
+/** Build "X-RTP-Stat: ..." header line from RTP statistics */
+static const char* mrcp_sofia_rtp_stat_header_build(const mpf_rtp_stream_stat_t *stat, apr_pool_t *pool)
+{
+	if(!stat || (!stat->rx_valid && !stat->tx_valid)) {
+		return NULL;
+	}
+
+	/* Key names follow the de facto P-RTP-Stat/X-RTP-Stat convention (Asterisk):
+	 * PS/OS = packets/octets sent, PR = packets received, PL = packets lost,
+	 * JI = jitter (ms), DU = duration (s), EN/DE = encoder/decoder codec.
+	 * Extra keys: PD = playout delay (ms), DI = discarded, IG = ignored,
+	 * LIP/RIP = local/remote RTP address.
+	 * Fields are ';' separated, so that OpenSIPS can read one with
+	 * $(hdr(X-RTP-Stat){param.value,PL}) */
+	return apr_psprintf(pool,
+		RTP_STAT_HEADER_NAME ": PS=%u;OS=%u;PR=%u;PL=%u;JI=%u;PD=%u;DI=%u;IG=%u;DU=%u;EN=%s;DE=%s;LIP=%s:%hu;RIP=%s:%hu",
+		stat->sent_packets,
+		stat->sent_octets,
+		stat->received_packets,
+		stat->lost_packets,
+		stat->jitter_ms,
+		stat->playout_delay,
+		stat->discarded_packets,
+		stat->ignored_packets,
+		(stat->duration_ms + 500) / 1000,
+		stat->tx_valid && stat->tx_codec ? stat->tx_codec : "none",
+		stat->rx_valid && stat->rx_codec ? stat->rx_codec : "none",
+		stat->local_ip ? stat->local_ip : "0.0.0.0",
+		stat->local_port,
+		stat->remote_ip ? stat->remote_ip : "0.0.0.0",
+		stat->remote_port);
+}
+
+/** Send the final response to a pending incoming BYE */
+static void mrcp_sofia_bye_respond(mrcp_sofia_session_t *sofia_session, const char *rtp_stat_header)
+{
+	if(!sofia_session->bye_pending) {
+		return;
+	}
+
+	if(rtp_stat_header) {
+		apt_log(SIP_LOG_MARK,APT_PRIO_INFO,"Answer BYE with %s",rtp_stat_header);
+	}
+	nua_respond(sofia_session->nh, SIP_200_OK,
+		NUTAG_WITH_SAVED(sofia_session->bye_event),
+		TAG_IF(rtp_stat_header,SIPTAG_HEADER_STR(rtp_stat_header)),
+		TAG_END());
+	nua_destroy_event(sofia_session->bye_event);
+	sofia_session->bye_pending = FALSE;
+}
+
 static apt_bool_t mrcp_sofia_on_session_terminate(mrcp_session_t *session)
 {
 	mrcp_sofia_session_t *sofia_session = session->obj;
 	if(sofia_session) {
+		if(sofia_session->nh && sofia_session->bye_pending) {
+			/* media is closed at this point: answer the BYE with the final RTP statistics */
+			const char *rtp_stat_header = mrcp_sofia_rtp_stat_header_build(session->rtp_stat,session->pool);
+			mrcp_sofia_bye_respond(sofia_session,rtp_stat_header);
+		}
 		if(sofia_session->nh) {
 			nua_handle_bind(sofia_session->nh, NULL);
 			nua_handle_destroy(sofia_session->nh);
@@ -400,8 +471,36 @@ static void mrcp_sofia_on_call_terminate(
 							sip_t const                 *sip,
 							tagi_t                       tags[])
 {
-	if(sofia_session) {
+	if(sofia_session && sofia_session->session && !sofia_session->terminate_requested) {
+		sofia_session->terminate_requested = TRUE;
 		mrcp_session_terminate_request(sofia_session->session);
+	}
+}
+
+static void mrcp_sofia_on_bye(
+							mrcp_sofia_agent_t   *sofia_agent,
+							nua_t                *nua,
+							nua_handle_t         *nh,
+							mrcp_sofia_session_t *sofia_session,
+							sip_t const          *sip,
+							tagi_t                tags[])
+{
+	if(!sofia_session || !sofia_session->session || sofia_session->bye_pending) {
+		/* no session (anymore) or a BYE is already pending: answer right away */
+		nua_respond(nh, SIP_200_OK, NUTAG_WITH_THIS(nua), TAG_END());
+		return;
+	}
+
+	/* hold the response until media is closed and RTP statistics are available,
+	   see mrcp_sofia_on_session_terminate() */
+	nua_save_event(nua, sofia_session->bye_event);
+	sofia_session->bye_pending = TRUE;
+
+	if(!sofia_session->terminate_requested) {
+		sofia_session->terminate_requested = TRUE;
+		if(mrcp_session_terminate_request(sofia_session->session) == FALSE) {
+			mrcp_sofia_bye_respond(sofia_session,NULL);
+		}
 	}
 }
 
@@ -606,6 +705,9 @@ static void mrcp_sofia_event_callback(
 			break;
 		case nua_i_state:
 			mrcp_sofia_on_state_change(sofia_agent,nh,sofia_session,sip,tags);
+			break;
+		case nua_i_bye:
+			mrcp_sofia_on_bye(sofia_agent,nua,nh,sofia_session,sip,tags);
 			break;
 		case nua_i_options:
 			mrcp_sofia_on_resource_discover(sofia_agent,nh,sofia_session,sip,tags);

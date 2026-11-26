@@ -27,6 +27,7 @@
 #include "mrcp_message.h"
 #include "mpf_termination_factory.h"
 #include "mpf_stream.h"
+#include "mpf_rtp_stream.h"
 #include "apt_consumer_task.h"
 #include "apt_log.h"
 
@@ -1043,6 +1044,20 @@ static apt_bool_t mrcp_server_session_terminate_send(mrcp_server_session_t *sess
 	}
 
 	mrcp_server_session_remove(session->server,session);
+
+	/* expose RTP statistics of the (first) RTP termination to the signaling agent */
+	session->base.rtp_stat = NULL;
+	for(i=0; i<session->terminations->nelts; i++) {
+		mrcp_termination_slot_t *slot = &APR_ARRAY_IDX(session->terminations,i,mrcp_termination_slot_t);
+		const mpf_rtp_stream_stat_t *rtp_stat;
+		if(!slot->termination) continue;
+
+		rtp_stat = mpf_rtp_stream_stat_get(mpf_termination_audio_stream_get(slot->termination));
+		if(rtp_stat && (rtp_stat->rx_valid || rtp_stat->tx_valid)) {
+			session->base.rtp_stat = rtp_stat;
+			break;
+		}
+	}
 
 	apt_log(APT_LOG_MARK,APT_PRIO_INFO,"Session Terminated "APT_NAMESID_FMT,MRCP_SESSION_NAMESID(session));
 	mrcp_session_terminate_response(&session->base);

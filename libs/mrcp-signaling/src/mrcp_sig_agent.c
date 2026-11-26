@@ -120,6 +120,7 @@ MRCP_DECLARE(mrcp_session_t*) mrcp_session_create_ex(apr_pool_t *pool, apt_bool_
 	session->request_vtable = NULL;
 	session->response_vtable = NULL;
 	session->event_vtable = NULL;
+	session->rtp_stat = NULL;
 	apt_string_reset(&session->id);
 	session->last_request_id = 0;
 	return session;
