@@ -78,6 +78,9 @@ struct mrcp_session_t {
 	const mrcp_session_response_vtable_t *response_vtable;
 	/** Virtual event methods */
 	const mrcp_session_event_vtable_t    *event_vtable;
+
+	/** RTP statistics of the session (set by server on termination, may be NULL) */
+	const struct mpf_rtp_stream_stat_t   *rtp_stat;
 };
 
 /** MRCP session request vtable */
