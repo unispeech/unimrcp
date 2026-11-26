@@ -75,6 +75,7 @@ struct mpf_rtp_stream_t {
 	/* statistics snapshot exposed via mpf_rtp_stream_stat_get() */
 	mpf_rtp_stream_stat_t       stat;
 	apr_time_t                  open_time;
+	apr_uint32_t                received_octets;
 	
 	apr_pool_t                 *pool;
 };
@@ -137,6 +138,7 @@ MPF_DECLARE(mpf_audio_stream_t*) mpf_rtp_stream_create(mpf_termination_t *termin
 	rtp_stream->state = MPF_MEDIA_DISABLED;
 	memset(&rtp_stream->stat,0,sizeof(rtp_stream->stat));
 	rtp_stream->open_time = 0;
+	rtp_stream->received_octets = 0;
 	rtp_receiver_init(&rtp_stream->receiver);
 	rtp_transmitter_init(&rtp_stream->transmitter);
 	rtp_stream->transmitter.sr_stat.ssrc = (apr_uint32_t)apr_time_now();
@@ -590,20 +592,18 @@ static apt_bool_t mpf_rtp_rx_stream_close(mpf_audio_stream_t *stream)
 	{
 		mpf_rtp_stream_stat_t *stat = &rtp_stream->stat;
 		const mpf_codec_descriptor_t *descriptor = stream->rx_descriptor;
-		apr_uint32_t clock_rate = 0;
-		if(descriptor) {
-			clock_rate = descriptor->rtp_sampling_rate ? descriptor->rtp_sampling_rate : descriptor->sampling_rate;
-		}
 		mpf_rtp_stream_stat_common_update(rtp_stream);
 		stat->received_packets = receiver->stat.received_packets;
+		stat->received_octets = receiver->stat.received_packets ? rtp_stream->received_octets : 0;
+		stat->expected_packets = receiver->stat.received_packets + receiver->stat.lost_packets;
 		stat->lost_packets = receiver->stat.lost_packets;
 		stat->discarded_packets = receiver->stat.discarded_packets;
 		stat->ignored_packets = receiver->stat.ignored_packets;
-		/* rr_stat.jitter is stored scaled by 16 (RFC 3550 A.8), as printed in the log above */
-		stat->jitter = receiver->rr_stat.jitter;
-		stat->jitter_ms = clock_rate ? (apr_uint32_t)(((apr_uint64_t)(receiver->rr_stat.jitter >> 4) * 1000) / clock_rate) : 0;
+		/* rr_stat.jitter is the RFC 3550 A.8 estimator, scaled by 16 (the "j:" value logged above) */
+		stat->jitter = receiver->rr_stat.jitter >> 4;
 		stat->playout_delay = mpf_jitter_buffer_playout_delay_get(receiver->jb);
 		stat->rx_codec = mpf_rtp_stream_codec_name_get(descriptor);
+		stat->rx_sampling_rate = descriptor ? descriptor->sampling_rate : 0;
 		stat->rx_valid = TRUE;
 	}
 
@@ -885,6 +885,11 @@ static apt_bool_t rtp_rx_packet_receive(mpf_rtp_stream_t *rtp_stream, void *buff
 	}
 
 	rtp_rx_seq_update(receiver,(apr_uint16_t)header->sequence);
+	if(receiver->stat.received_packets == 1) {
+		/* first packet since (re)start of receiver statistics */
+		rtp_stream->received_octets = 0;
+	}
+	rtp_stream->received_octets += (apr_uint32_t)size;
 	
 	if(header->type == descriptor->payload_type) {
 		/* codec */
@@ -1019,6 +1024,7 @@ static apt_bool_t mpf_rtp_tx_stream_close(mpf_audio_stream_t *stream)
 	rtp_stream->stat.sent_packets = rtp_stream->transmitter.sr_stat.sent_packets;
 	rtp_stream->stat.sent_octets = rtp_stream->transmitter.sr_stat.sent_octets;
 	rtp_stream->stat.tx_codec = mpf_rtp_stream_codec_name_get(stream->tx_descriptor);
+	rtp_stream->stat.tx_sampling_rate = stream->tx_descriptor ? stream->tx_descriptor->sampling_rate : 0;
 	rtp_stream->stat.tx_valid = TRUE;
 	return TRUE;
 }
@@ -1516,6 +1522,13 @@ static APR_INLINE void rtcp_rr_get(mpf_rtp_stream_t *rtp_stream, rtcp_rr_stat_t 
 				rr_stat->jitter,
 				rr_stat->lost,
 				rr_stat->fraction);
+
+	if(rr_stat->ssrc == rtp_stream->transmitter.sr_stat.ssrc) {
+		/* report block about our own stream: keep remote view of loss/jitter */
+		rtp_stream->stat.remote_lost_packets = rr_stat->lost > 0 ? (apr_uint32_t)rr_stat->lost : 0;
+		rtp_stream->stat.remote_jitter = rr_stat->jitter;
+		rtp_stream->stat.remote_rr_valid = TRUE;
+	}
 }
 
 static apt_bool_t mpf_rtcp_compound_packet_receive(mpf_rtp_stream_t *rtp_stream, char *buffer, apr_size_t length)

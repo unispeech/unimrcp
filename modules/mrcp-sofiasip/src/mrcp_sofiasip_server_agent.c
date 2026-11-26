@@ -65,8 +65,9 @@ struct mrcp_sofia_session_t {
 	apt_bool_t                  terminate_requested;
 };
 
-/** Name of the SIP header carrying RTP statistics (as expected by heplify-server, case-sensitive) */
-#define RTP_STAT_HEADER_NAME "X-RTP-Stat"
+/** Name of the SIP headers carrying RTP statistics (AVM X-RTP v3.2, as parsed by heplify-server, case-sensitive) */
+#define RTP_STAT_HEADER_NAME     "X-RTP-Stat"
+#define RTP_STAT_ADD_HEADER_NAME "X-RTP-Stat-Add"
 
 /* Task Interface */
 static void mrcp_sofia_task_on_offline(apt_task_t *base);
@@ -320,37 +321,67 @@ static apt_bool_t mrcp_sofia_on_session_answer(mrcp_session_t *session, mrcp_ses
 	return TRUE;
 }
 
-/** Build "X-RTP-Stat: ..." header line from RTP statistics */
+/** Format codec as in AVM X-RTP spec: "PCMU", "PCMU/16000", "G722" */
+static const char* mrcp_sofia_rtp_stat_codec_format(const char *name, apr_uint16_t sampling_rate, apr_pool_t *pool)
+{
+	if(sampling_rate && sampling_rate != 8000 && strcmp(name,"G722") != 0) {
+		return apr_psprintf(pool,"%s/%hu",name,sampling_rate);
+	}
+	return name;
+}
+
+/** Build "X-RTP-Stat: ...\r\nX-RTP-Stat-Add: ..." header lines from RTP statistics
+ *
+ * Format follows the AVM "X-RTP" spec v3.2 (QoS parameters via SIP BYE),
+ * as also produced by baresip and parsed by heplify-server:
+ *   CD    = call duration in s (baresip extension)
+ *   PS/OS = audio packets/octets sent
+ *   PR/ER/OR = audio packets received / expected / octets received
+ *   PL    = packets lost <receive>,<send> (send side from remote RTCP RR, 0 if none)
+ *   PD    = packets discarded <receive>,<send> (baresip extension)
+ *   EN/DE = encoder/decoder codec (omitted if the direction is not active)
+ *   JI    = interarrival jitter <receive>,<send> in RTP timestamp units (RFC 3550 6.4.1)
+ *   IP    = <local ip:port>,<remote ip:port>
+ * X-RTP-Stat-Add:
+ *   DQ    = decoder queue delay in ms (jitter buffer playout delay)
+ * Fields are ';' separated: OpenSIPS can read one with $(hdr(X-RTP-Stat){param.value,PR})
+ */
 static const char* mrcp_sofia_rtp_stat_header_build(const mpf_rtp_stream_stat_t *stat, apr_pool_t *pool)
 {
+	const char *codecs = "";
 	if(!stat || (!stat->rx_valid && !stat->tx_valid)) {
 		return NULL;
 	}
 
-	/* Key names follow the de facto P-RTP-Stat/X-RTP-Stat convention (Asterisk):
-	 * PS/OS = packets/octets sent, PR = packets received, PL = packets lost,
-	 * JI = jitter (ms), DU = duration (s), EN/DE = encoder/decoder codec.
-	 * Extra keys: PD = playout delay (ms), DI = discarded, IG = ignored,
-	 * LIP/RIP = local/remote RTP address.
-	 * Fields are ';' separated, so that OpenSIPS can read one with
-	 * $(hdr(X-RTP-Stat){param.value,PL}) */
+	if(stat->tx_valid && stat->tx_codec) {
+		codecs = apr_psprintf(pool,"EN=%s;",
+			mrcp_sofia_rtp_stat_codec_format(stat->tx_codec,stat->tx_sampling_rate,pool));
+	}
+	if(stat->rx_valid && stat->rx_codec) {
+		codecs = apr_psprintf(pool,"%sDE=%s;",codecs,
+			mrcp_sofia_rtp_stat_codec_format(stat->rx_codec,stat->rx_sampling_rate,pool));
+	}
+
 	return apr_psprintf(pool,
-		RTP_STAT_HEADER_NAME ": PS=%u;OS=%u;PR=%u;PL=%u;JI=%u;PD=%u;DI=%u;IG=%u;DU=%u;EN=%s;DE=%s;LIP=%s:%hu;RIP=%s:%hu",
+		RTP_STAT_HEADER_NAME ": CD=%u;PS=%u;OS=%u;PR=%u;ER=%u;OR=%u;PL=%u,%u;PD=%u,0;%sJI=%u,%u;IP=%s:%hu,%s:%hu\r\n"
+		RTP_STAT_ADD_HEADER_NAME ": DQ=%u",
+		(stat->duration_ms + 500) / 1000,
 		stat->sent_packets,
 		stat->sent_octets,
 		stat->received_packets,
+		stat->expected_packets,
+		stat->received_octets,
 		stat->lost_packets,
-		stat->jitter_ms,
-		stat->playout_delay,
+		stat->remote_rr_valid ? stat->remote_lost_packets : 0,
 		stat->discarded_packets,
-		stat->ignored_packets,
-		(stat->duration_ms + 500) / 1000,
-		stat->tx_valid && stat->tx_codec ? stat->tx_codec : "none",
-		stat->rx_valid && stat->rx_codec ? stat->rx_codec : "none",
+		codecs,
+		stat->jitter,
+		stat->remote_rr_valid ? stat->remote_jitter : 0,
 		stat->local_ip ? stat->local_ip : "0.0.0.0",
 		stat->local_port,
 		stat->remote_ip ? stat->remote_ip : "0.0.0.0",
-		stat->remote_port);
+		stat->remote_port,
+		stat->playout_delay);
 }
 
 /** Send the final response to a pending incoming BYE */
@@ -361,7 +392,7 @@ static void mrcp_sofia_bye_respond(mrcp_sofia_session_t *sofia_session, const ch
 	}
 
 	if(rtp_stat_header) {
-		apt_log(SIP_LOG_MARK,APT_PRIO_INFO,"Answer BYE with %s",rtp_stat_header);
+		apt_log(SIP_LOG_MARK,APT_PRIO_INFO,"Answer BYE with RTP statistics\n%s",rtp_stat_header);
 	}
 	nua_respond(sofia_session->nh, SIP_200_OK,
 		NUTAG_WITH_SAVED(sofia_session->bye_event),

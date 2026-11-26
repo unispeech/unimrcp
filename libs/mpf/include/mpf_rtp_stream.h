@@ -77,31 +77,44 @@ struct mpf_rtp_stream_stat_t {
 
 	/** Number of received packets */
 	apr_uint32_t received_packets;
+	/** Number of received payload octets */
+	apr_uint32_t received_octets;
+	/** Number of expected packets (based on sequence numbers) */
+	apr_uint32_t expected_packets;
 	/** Number of lost packets */
 	apr_uint32_t lost_packets;
 	/** Number of discarded packets (jitter buffer) */
 	apr_uint32_t discarded_packets;
 	/** Number of ignored packets */
 	apr_uint32_t ignored_packets;
-	/** Interarrival jitter in RTP timestamp units */
+	/** Interarrival jitter in RTP timestamp units (RFC 3550 6.4.1) */
 	apr_uint32_t jitter;
-	/** Interarrival jitter in msec */
-	apr_uint32_t jitter_ms;
 	/** Jitter buffer playout delay in msec */
 	apr_uint32_t playout_delay;
 
 	/** Number of sent packets */
 	apr_uint32_t sent_packets;
-	/** Number of sent octets */
+	/** Number of sent payload octets */
 	apr_uint32_t sent_octets;
+
+	/** Remote RTCP receiver report about our stream has been received */
+	apt_bool_t   remote_rr_valid;
+	/** Cumulative number of packets lost, as reported by remote RTCP RR */
+	apr_uint32_t remote_lost_packets;
+	/** Interarrival jitter in RTP timestamp units, as reported by remote RTCP RR */
+	apr_uint32_t remote_jitter;
 
 	/** Duration of the RTP stream in msec (from first open to last close) */
 	apr_uint32_t duration_ms;
 
 	/** Name of the codec used to decode (receive) */
 	const char  *rx_codec;
+	/** Sampling rate of the codec used to decode (receive) */
+	apr_uint16_t rx_sampling_rate;
 	/** Name of the codec used to encode (transmit) */
 	const char  *tx_codec;
+	/** Sampling rate of the codec used to encode (transmit) */
+	apr_uint16_t tx_sampling_rate;
 };
 
 /**
